@@ -30,6 +30,13 @@ function cleanWatchLocal(w) {
     origins: (Array.isArray(w.origins) ? w.origins : ['nl', 'grens']).filter(o => o === 'nl' || o === 'grens'),
     dest: w.dest && (w.dest === 'europa' || w.dest === 'wereld' || DEST[w.dest]) ? w.dest : 'europa',
     maxPP: +w.maxPP > 0 ? Math.round(+w.maxPP) : null,
+    // Hoe lang blijf je (alleen bij heen en terug)? Leeg = maakt niet uit
+    minNights: !oneway && +w.minNights > 0 ? Math.min(60, Math.round(+w.minNights)) : null,
+    maxNights: !oneway && +w.maxNights > 0 ? Math.min(60, Math.round(+w.maxNights)) : null,
+    // Extra vliegvelden in de buurt (bijv. Corfu voor Zuid-Albanië): ook die worden gezocht
+    extraCodes: (Array.isArray(w.extraCodes) ? w.extraCodes : []).map(c => String(c).toUpperCase().trim()).filter(c => /^[A-Z]{3}$/.test(c)).slice(0, 4),
+    // Vaste reis: de dagelijkse controle zoekt deze als eerste en meldt elke dag de beste prijs
+    priority: !!w.priority,
     modes: (Array.isArray(w.modes) ? w.modes : WMODES).filter(m => WMODES.includes(m)),
     notify: w.notify !== false, created: w.created || new Date().toISOString(),
     lastSearch: w.lastSearch || null, lastInfo: w.lastInfo || null,
@@ -67,7 +74,17 @@ function watchFits(e, w) {
   if (!w.modes.includes(e.mode === 'combi' ? 'trein' : e.mode)) return false;
   if (w.dest === 'europa') return contOf(e.dest) === 'EU';
   if (w.dest === 'wereld') return true;
-  return e.to === w.dest;
+  if (e.to === w.dest) return true;
+  // Extra vliegvelden in de buurt tellen ook mee
+  if (!w.extraCodes.length || !e.dest) return false;
+  return [e.arr, e.dest.iata, ...(e.dest.codes || [])].some(c => c && w.extraCodes.includes(c));
+}
+// Past het aantal nachten? (Deals zonder vaste datum tellen altijd mee)
+function watchNightsOk(e, w) {
+  if (w.oneway || e.nights == null) return true;
+  if (w.minNights && e.nights < w.minNights) return false;
+  if (w.maxNights && e.nights > w.maxNights) return false;
+  return true;
 }
 function watchMatches(w) {
   const today = todayISO(), seen = new Map();
@@ -78,6 +95,7 @@ function watchMatches(w) {
     if (!watchFits(e, w)) continue;
     const pr = watchPrice(e, w); if (!pr) continue;
     if (w.maxPP && pr.pp > w.maxPP) continue;
+    if (!watchNightsOk(e, w)) continue;
     let kind, offOut = 0, offBack = 0;
     if (!e.out) kind = 'free';
     else {
@@ -149,7 +167,7 @@ async function searchWatch(w, opt = {}) {
   if (dTo < dFrom) return { asked: 0, found: 0 };
   const origins = [...(w.origins.includes('nl') ? WATCH_NL : []), ...(w.origins.includes('grens') ? WATCH_BORDER : [])];
   const dest = DEST[w.dest];
-  const targets = dest ? [dest.iata || dest.en || dest.n] : ['Europe'];
+  const targets = dest ? [dest.iata || dest.en || dest.n, ...w.extraCodes] : ['Europe'];
   const tasks = [];
   for (const o of origins) for (const t of targets) tasks.push({ o, t });
   if (!dest && w.dest === 'wereld') ['Africa', 'Asia', 'North America'].forEach(t => tasks.push({ o: 'AMS', t, far: true }));
@@ -163,6 +181,7 @@ async function searchWatch(w, opt = {}) {
       const bFrom = maxISO(addDays(w.backFrom, -pad), dFrom), bTo = addDays(w.backTo, pad);
       if (bTo < bFrom) return;
       input.returnDate = ddmmyyyy(bFrom); input.returnDateTo = ddmmyyyy(bTo);
+      if (w.minNights || w.maxNights) { input.nights_in_dst_from = w.minNights || 1; input.nights_in_dst_to = w.maxNights || 60; }
     }
     if (w.maxPP && !opt.wide) input.price_to = Math.ceil(w.maxPP * w.people);
     asked++;
@@ -172,6 +191,7 @@ async function searchWatch(w, opt = {}) {
       for (const it of ((res.payload && res.payload.itineraries) || [])) {
         const d = kiwiToDeal(it, checked, tag);
         if (!d || (!w.oneway && !d.back) || (w.oneway && d.back)) continue;
+        if (d.back && !opt.wide && ((w.minNights && dayDiff(d.out, d.back) < w.minNights) || (w.maxNights && dayDiff(d.out, d.back) > w.maxNights))) continue;
         d.id += '-' + d.out.slice(5).replace('-', '') + (d.back ? '-' + d.back.slice(5).replace('-', '') : ''); // één deal per datum
         const total = d.price;
         d.priceTotal = total; d.people = w.people; d.watch = w.id;
@@ -226,7 +246,8 @@ async function autoSearchWatches() {
 const cleanWatchCloud = w => {
   const d = DEST[w.dest];
   return { name: w.name, oneway: w.oneway, outFrom: w.outFrom, outTo: w.outTo, backFrom: w.backFrom, backTo: w.backTo, people: w.people, origins: w.origins,
-    dest: w.dest, destName: d ? d.n : w.dest === 'wereld' ? 'Hele wereld' : 'Europa', codes: d ? (d.codes || []) : [], maxPP: w.maxPP, modes: w.modes, notify: w.notify, created: w.created };
+    dest: w.dest, destName: d ? d.n : w.dest === 'wereld' ? 'Hele wereld' : 'Europa', codes: d ? [...(d.codes || []), ...w.extraCodes] : [], extraCodes: w.extraCodes,
+    minNights: w.minNights, maxNights: w.maxNights, priority: w.priority, maxPP: w.maxPP, modes: w.modes, notify: w.notify, created: w.created };
 };
 async function cloudSetWatch(w) { if (CLOUD.db && CLOUD.isOwner) { try { await CLOUD.db.collection('watches').doc(w.id).set(cleanWatchCloud(w)); } catch (err) { toast('Reisdata alleen in deze browser bewaard (database niet bereikbaar).'); } } }
 async function cloudDelWatch(id) { if (CLOUD.db && CLOUD.isOwner) { try { await CLOUD.db.collection('watches').doc(id).delete(); } catch (err) { /* lokaal wel weg */ } } }
@@ -267,6 +288,8 @@ const rangeNL = (a, b) => {
   return A.getMonth() === B.getMonth() && A.getFullYear() === B.getFullYear() ? `${DOW[A.getDay()]} ${A.getDate()} – ${DOW[B.getDay()]} ${B.getDate()} ${MONTHS[B.getMonth()]}` : `${dateNL(a)} – ${dateNL(b)}`;
 };
 const watchName = w => w.name || (w.oneway ? `Weg ${rangeNL(w.outFrom, w.outTo)}` : `${rangeNL(w.outFrom, w.outTo)} → ${rangeNL(w.backFrom, w.backTo)}`);
+// Naam van een vliegveld-code (voor extra vliegvelden zoals CFU = Corfu)
+const nameOfCode = c => { const a = (BASE.ap || {})[c]; if (!a) return c; const n = String(a[3] || c), m = n.match(/\(([^)]+)\)/); return m ? m[1] : n; };
 const offText = (n, what) => (n ? `${what} ${Math.abs(n)} dag${Math.abs(n) === 1 ? '' : 'en'} ${n < 0 ? 'eerder' : 'later'}` : '');
 const SESSION_NEW = new Map();
 let watchShowAll = new Set();
@@ -317,6 +340,8 @@ function watchCard(w) {
   const best = m.exact[0];
   const destTxt = w.dest === 'europa' ? 'Europa' : w.dest === 'wereld' ? 'hele wereld' : DEST[w.dest].n;
   const fromTxt = w.origins.length === 2 ? 'Nederland en net over de grens' : w.origins[0] === 'nl' ? 'Nederland' : 'net over de grens';
+  const nightsTxt = w.oneway || (!w.minNights && !w.maxNights) ? '' : ` · ${w.minNights && w.maxNights ? (w.minNights === w.maxNights ? w.minNights : `${w.minNights}–${w.maxNights}`) : w.minNights ? `minstens ${w.minNights}` : `hooguit ${w.maxNights}`} nachten`;
+  const extraTxt = w.extraCodes.length ? ` (ook via ${w.extraCodes.map(c => esc(nameOfCode(c))).join(', ')})` : '';
   const modesTxt = w.modes.length === 3 ? '' : ' · ' + w.modes.map(k => MODES[k].label.toLowerCase()).join(' en ');
   const status = busy ? `<span class="w-busy">${icon('i-radar', 'sm')} Live zoeken bij Kiwi.com…</span>`
     : w.lastSearch ? `Live gezocht ${esc(timeNL(w.lastSearch))}${w.lastInfo && w.lastInfo.wide ? ' · ook 2 dagen ruimer en met 1 overstap' : ''}${w.lastInfo && w.lastInfo.error ? ` · ${esc(w.lastInfo.error)}` : ''}`
@@ -333,7 +358,8 @@ function watchCard(w) {
     <div class="w-head">
       <div class="w-titles"><h3 id="wt-${esc(w.id)}">${esc(watchName(w))}</h3>
         <div class="w-when"><span>${icon('i-enkel', 'sm')} Heen <b>${esc(rangeNL(w.outFrom, w.outTo))}</b></span>${w.oneway ? '<span class="muted">enkele reis</span>' : `<span>${icon('i-retour', 'sm')} Terug <b>${esc(rangeNL(w.backFrom, w.backTo))}</b></span>`}</div>
-        <div class="small muted">${w.people} persoon${w.people === 1 ? '' : 'en'} · vanaf ${fromTxt} · ${esc(destTxt)}${w.maxPP ? ` · max ${eur(w.maxPP)} p.p.` : ''}${modesTxt}</div></div>
+        <div class="small muted">${w.people} ${w.people === 1 ? 'persoon' : 'personen'} · vanaf ${fromTxt} · ${esc(destTxt)}${extraTxt}${nightsTxt}${w.maxPP ? ` · max ${eur(w.maxPP)} p.p.` : ''}${modesTxt}</div></div>
+      ${w.priority ? '<span class="badge live w-prio" title="De dagelijkse controle zoekt deze reis elke ochtend als eerste en meldt de beste prijs">Elke dag gecheckt</span>' : ''}
       ${sess.size ? `<span class="badge top w-new">${sess.size} nieuw</span>` : ''}
     </div>
     ${exp ? '<p class="small muted">Deze periode is voorbij.</p>' : `<div class="w-stats">
@@ -377,7 +403,8 @@ function nextDow(dow, from = todayISO()) { let d = addDays(from, 1); while (new 
 function wfSet(v) {
   wfTrip = v.oneway ? 'enkel' : 'retour';
   $$('#wfTrip [data-wtrip]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.wtrip === wfTrip)));
-  $('#wfBackSet').hidden = wfTrip === 'enkel';
+  $('#wfBackSet').hidden = $('#wfNightsSet').hidden = wfTrip === 'enkel';
+  $('#wfMinN').value = v.minNights || ''; $('#wfMaxN').value = v.maxNights || '';
   $('#wfOutFrom').value = v.outFrom || ''; $('#wfOutTo').value = v.outTo || '';
   $('#wfBackFrom').value = v.backFrom || ''; $('#wfBackTo').value = v.backTo || '';
   wfHint();
@@ -394,7 +421,8 @@ function wfRead() {
   return { name: $('#wfName').value.trim(), oneway: wfTrip === 'enkel', outFrom: $('#wfOutFrom').value, outTo: $('#wfOutTo').value,
     backFrom: $('#wfBackFrom').value, backTo: $('#wfBackTo').value, people: wfPeople, dest: $('#wfDest').value,
     maxPP: +$('#wfMax').value || null, origins: [$('#wfNL').checked && 'nl', $('#wfBorder').checked && 'grens'].filter(Boolean),
-    modes: $$('#wfModes input').filter(c => c.checked).map(c => c.value), notify: $('#wfNotify').checked };
+    modes: $$('#wfModes input').filter(c => c.checked).map(c => c.value), notify: $('#wfNotify').checked,
+    minNights: wfTrip === 'enkel' ? null : +$('#wfMinN').value || null, maxNights: wfTrip === 'enkel' ? null : +$('#wfMaxN').value || null };
 }
 function wfCheck(v) {
   const t = todayISO();
@@ -406,6 +434,8 @@ function wfCheck(v) {
     if (v.backTo < v.backFrom) return 'Bij Terug moet de tweede datum na de eerste liggen.';
     if (v.backTo < v.outFrom) return 'Je komt terug voordat je vertrekt. Controleer de datums.';
   }
+  if (!v.oneway && v.minNights && v.maxNights && v.minNights > v.maxNights) return 'Bij nachten moet het eerste getal kleiner zijn dan het tweede.';
+  if (!v.oneway && v.minNights && dayDiff(v.outFrom, v.backTo) < v.minNights) return `Met deze datums kun je geen ${v.minNights} nachten weg. Kies latere terugdatums of minder nachten.`;
   if (dayDiff(v.outFrom, v.outTo) > 45 || (!v.oneway && dayDiff(v.backFrom, v.backTo) > 45)) return 'Kies een periode van hooguit 45 dagen.';
   if (!v.origins.length) return 'Kies minstens één plek om te vertrekken.';
   if (!v.modes.length) return 'Kies minstens één soort vervoer.';
@@ -415,7 +445,8 @@ function wfHint() {
   const v = wfRead(), err = wfCheck(v), h = $('#wfHint');
   if (err) { h.textContent = ''; return; }
   const nMin = v.oneway ? null : Math.max(0, dayDiff(v.outTo, v.backFrom)), nMax = v.oneway ? null : dayDiff(v.outFrom, v.backTo);
-  h.textContent = v.oneway ? `Vertrek op een van ${dayDiff(v.outFrom, v.outTo) + 1} dagen.` : `Je bent ${nMin === nMax ? nMax : `${nMin} tot ${nMax}`} nachten weg.`;
+  const lo = v.minNights ? Math.max(nMin, v.minNights) : nMin, hi = v.maxNights ? Math.min(nMax, v.maxNights) : nMax;
+  h.textContent = v.oneway ? `Vertrek op een van ${dayDiff(v.outFrom, v.outTo) + 1} dagen.` : `Je bent ${lo === hi ? hi : `${lo} tot ${hi}`} nachten weg.`;
 }
 function wfQuick() {
   const t = todayISO(), q = [];
@@ -428,7 +459,7 @@ function wfQuick() {
     if (q.length >= 4) break;
   }
   $('#wfQuick').innerHTML = q.map(x => `<button type="button" class="chip" data-wq="${x.id}">${esc(x.n)}</button>`).join('');
-  $('#wfQuick').onclick = ev => { const b = ev.target.closest('[data-wq]'); if (!b) return; const x = q.find(y => y.id === b.dataset.wq); wfSet({ ...x.v, oneway: wfTrip === 'enkel' }); if (!$('#wfName').value) $('#wfName').value = x.id === 'wknd' ? '' : x.n; };
+  $('#wfQuick').onclick = ev => { const b = ev.target.closest('[data-wq]'); if (!b) return; const x = q.find(y => y.id === b.dataset.wq); wfSet({ ...x.v, oneway: wfTrip === 'enkel', minNights: +$('#wfMinN').value || null, maxNights: +$('#wfMaxN').value || null }); if (!$('#wfName').value) $('#wfName').value = x.id === 'wknd' ? '' : x.n; };
 }
 function wfStart(w) {
   wfEdit = w ? w.id : null;
@@ -456,7 +487,7 @@ function initWatchForm() {
   }); });
   $$('#wfTrip [data-wtrip]').forEach(b => b.addEventListener('click', () => {
     wfTrip = b.dataset.wtrip; $$('#wfTrip [data-wtrip]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
-    $('#wfBackSet').hidden = wfTrip === 'enkel'; wfHint();
+    $('#wfBackSet').hidden = $('#wfNightsSet').hidden = wfTrip === 'enkel'; wfHint();
   }));
   $('#wfMinus').addEventListener('click', () => { wfPeople = Math.max(1, wfPeople - 1); $('#wfPeople').textContent = wfPeople; });
   $('#wfPlus').addEventListener('click', () => { wfPeople = Math.min(9, wfPeople + 1); $('#wfPeople').textContent = wfPeople; });

@@ -321,6 +321,10 @@
         <fieldset class="w-dates" id="wfBackSet"><legend>Terug: terugkomen tussen</legend>
           <div class="w-pair"><label><span class="sr-only">Vroegste terugkomdatum</span><input class="input" type="date" id="wfBackFrom"></label>
             <span aria-hidden="true">t/m</span><label><span class="sr-only">Laatste terugkomdatum</span><input class="input" type="date" id="wfBackTo"></label></div></fieldset>
+        <div class="field" id="wfNightsSet"><span class="lbl" id="lblWfN">Hoe lang blijf je? (mag leeg)</span>
+          <div class="w-pair" role="group" aria-labelledby="lblWfN"><label><span class="sr-only">Minste aantal nachten</span><input class="input" type="number" id="wfMinN" min="1" max="60" inputmode="numeric" placeholder="min"></label>
+            <span aria-hidden="true">t/m</span><label><span class="sr-only">Meeste aantal nachten</span><input class="input" type="number" id="wfMaxN" min="1" max="60" inputmode="numeric" placeholder="max"></label></div>
+          <span class="small muted">nachten</span></div>
         <p class="small muted" id="wfHint" aria-live="polite"></p>
         <div class="field"><label for="wfDest">Waarheen?</label><select class="input" id="wfDest"></select></div>
         <div class="w-two">
